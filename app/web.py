@@ -15,7 +15,7 @@ def configure(loop, bot, dispatcher):
 def health():
     return jsonify({"status": "ok"})
 
-@app.post("/telegram/webhook")
+@app.post(settings.webhook_path)
 def telegram_webhook():
     if not _loop or not _bot or not _dispatcher:
         abort(503)
@@ -25,9 +25,7 @@ def telegram_webhook():
     if not payload:
         abort(400)
     update = Update.model_validate(payload, context={"bot": _bot})
-    future = __import__("asyncio").run_coroutine_threadsafe(
-        _dispatcher.feed_update(_bot, update), _loop
-    )
+    future = __import__("asyncio").run_coroutine_threadsafe(_dispatcher.feed_update(_bot, update), _loop)
     try:
         future.result(timeout=20)
     except Exception:
