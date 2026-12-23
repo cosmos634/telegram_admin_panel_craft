@@ -2,12 +2,12 @@ from datetime import datetime, timezone
 from aiogram import Router, F, Bot
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message
 from .config import settings
 from .db import db
-from .keyboards import main_menu, channel_keyboard
+from .keyboards import main_menu, url_keyboard
 from .publisher import extract_message, publish_message
-from .states import PostFlow
+from .states import PostFlow, EditFlow
 
 router = Router()
 
@@ -20,8 +20,7 @@ async def reject_non_admin(message: Message):
 
 @router.message(CommandStart())
 async def start(message: Message):
-    if is_admin(message.from_user.id):
-        await message.answer("COSMOS • Channel Control\nBoshqaruv paneli tayyor.", reply_markup=main_menu())
+    await message.answer("COSMOS • Channel Control\nBoshqaruv paneli tayyor.", reply_markup=main_menu())
 
 @router.message(Command("addchannel"))
 async def add_channel(message: Message, bot: Bot):
@@ -38,13 +37,51 @@ async def add_channel(message: Message, bot: Bot):
     except Exception:
         await message.answer("Kanalni tekshirib bo‘lmadi. Bot admin ekanini va username to‘g‘riligini tekshiring.")
 
+@router.message(Command("editpost"))
+async def edit_post_start(message: Message, state: FSMContext):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await message.answer("Foydalanish: /editpost POST_ID")
+    post = await db.get_post(int(parts[1]))
+    if not post or post["status"] != "sent":
+        return await message.answer("Yuborilgan post topilmadi.")
+    await state.clear()
+    await state.update_data(edit_post_id=int(parts[1]))
+    await state.set_state(EditFlow.content)
+    await message.answer("Yangi matn yoki caption yuboring. Bu barcha kanallardagi postni tahrirlaydi.")
+
+@router.message(EditFlow.content)
+async def edit_post_content(message: Message, state: FSMContext, bot: Bot):
+    if not message.text:
+        return await message.answer("Hozircha faqat matn/caption tahriri qo‘llab-quvvatlanadi.")
+    data = await state.get_data()
+    post_id = int(data["edit_post_id"])
+    post = await db.get_post(post_id)
+    deliveries = await db.get_post_deliveries(post_id)
+    changed = 0
+    markup = url_keyboard(post.get("buttons") or [])
+    for item in deliveries:
+        channel = item.get("channels") or {}
+        try:
+            if post["content_type"] == "text":
+                await bot.edit_message_text(message.text, chat_id=int(channel["chat_id"]),
+                                            message_id=int(item["telegram_message_id"]), reply_markup=markup)
+            else:
+                await bot.edit_message_caption(message.text, chat_id=int(channel["chat_id"]),
+                                               message_id=int(item["telegram_message_id"]), reply_markup=markup)
+            changed += 1
+        except Exception:
+            continue
+    await db.update_post(post_id, {"text_content": message.text})
+    await state.clear()
+    await message.answer(f"✏️ {changed}/{len(deliveries)} ta kanal posti tahrirlandi.")
+
 @router.message(F.text == "📢 Kanallar")
 async def channels(message: Message):
     items = await db.list_channels()
     if not items:
         return await message.answer("Kanallar yo‘q. /addchannel @username")
-    lines = [f"• {c['title']} — <code>{c['chat_id']}</code>" for c in items]
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    await message.answer("\n".join(f"• {c['title']} — <code>{c['chat_id']}</code>" for c in items), parse_mode="HTML")
 
 @router.message(F.text == "📊 Statistika")
 async def statistics(message: Message, bot: Bot):
@@ -55,8 +92,10 @@ async def statistics(message: Message, bot: Bot):
     for channel in channels:
         try:
             count = await bot.get_chat_member_count(int(channel["chat_id"]))
+            baseline = await db.subscriber_growth(int(channel["id"]))
             await db.save_snapshot(int(channel["id"]), count)
-            lines.append(f"• {channel['title']}: <b>{count:,}</b>")
+            growth = f" | 30 kunlik: {count - baseline:+,}" if baseline is not None else " | 30 kunlik: yig‘ilmoqda"
+            lines.append(f"• {channel['title']}: <b>{count:,}</b>{growth}")
         except Exception:
             lines.append(f"• {channel['title']}: ma’lumot olinmadi")
     await message.answer("📊 <b>Obunachilar</b>\n" + "\n".join(lines), parse_mode="HTML")
@@ -102,7 +141,7 @@ async def receive_buttons(message: Message, state: FSMContext):
     data["channels"] = [int(c["id"]) for c in channels]
     await state.update_data(**data)
     await state.set_state(PostFlow.schedule)
-    await message.answer("Hozir yuborish uchun NOW yozing. Rejalashtirish uchun ISO sana kiriting: 2027-01-01 18:30")
+    await message.answer("Hozir yuborish uchun NOW yozing. Rejalashtirish uchun sana-vaqt kiriting (Dushanbe): 2027-01-01 18:30")
 
 @router.message(PostFlow.schedule)
 async def finish_post(message: Message, state: FSMContext, bot: Bot):
@@ -111,22 +150,19 @@ async def finish_post(message: Message, state: FSMContext, bot: Bot):
     scheduled_at = None
     if raw.upper() != "NOW":
         try:
-            scheduled_at = datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).isoformat()
+            from zoneinfo import ZoneInfo
+            scheduled_at = datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(
+                tzinfo=ZoneInfo(settings.timezone)).astimezone(timezone.utc).isoformat()
         except ValueError:
             return await message.answer("Sana formati noto‘g‘ri. Masalan: 2027-01-01 18:30 yoki NOW")
     payload = data["post"]
-    payload.update({
-        "buttons": payload.get("buttons", []),
-        "created_by": message.from_user.id,
-        "status": "scheduled" if scheduled_at else "sending",
-        "scheduled_at": scheduled_at,
-        "target_channel_ids": data["channels"],
-    })
+    payload.update({"buttons": payload.get("buttons", []), "created_by": message.from_user.id,
+                    "status": "scheduled" if scheduled_at else "sending", "scheduled_at": scheduled_at,
+                    "target_channel_ids": data["channels"]})
     post = await db.create_post(payload)
     await state.clear()
     if scheduled_at:
-        await message.answer(f"🗓 Post #{post['id']} rejalashtirildi: {scheduled_at}")
-        return
+        return await message.answer(f"🗓 Post #{post['id']} rejalashtirildi: {raw}")
     try:
         selected = [c for c in await db.list_channels() if int(c["id"]) in data["channels"]]
         count = await publish_message(bot, post, selected, int(post["id"]))
@@ -144,3 +180,11 @@ async def scheduled_job(bot: Bot):
             await publish_message(bot, post, channels, int(post["id"]))
         except Exception:
             await db.update_post(int(post["id"]), {"status": "failed"})
+
+async def snapshot_job(bot: Bot):
+    for channel in await db.list_channels():
+        try:
+            count = await bot.get_chat_member_count(int(channel["chat_id"]))
+            await db.save_snapshot(int(channel["id"]), count)
+        except Exception:
+            continue
