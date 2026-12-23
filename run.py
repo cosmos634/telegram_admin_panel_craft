@@ -1,14 +1,15 @@
 import asyncio
 import logging
-import threading
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from app.config import settings
+from app.db import db
 from app.handlers import router, scheduled_job, snapshot_job
-from app.web import app, configure
 
 logging.basicConfig(
     level=logging.INFO,
@@ -17,64 +18,67 @@ logging.basicConfig(
 logger = logging.getLogger("cosmos.bot")
 
 
-def start_loop(loop):
-    asyncio.set_event_loop(loop)
-    loop.run_forever()
+def create_app() -> web.Application:
+    settings.validate()
+    if not settings.webhook_base_url or not settings.webhook_secret:
+        raise RuntimeError("WEBHOOK_BASE_URL and WEBHOOK_SECRET are required")
 
+    bot = Bot(settings.bot_token)
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
 
-async def startup(bot, dp):
-    webhook_url = f"{settings.webhook_base_url}{settings.webhook_path}"
-    logger.info("Starting Telegram bot. Webhook endpoint: %s", settings.webhook_path)
-
-    await bot.set_webhook(
-        url=webhook_url,
-        secret_token=settings.webhook_secret,
-        allowed_updates=dp.resolve_used_update_types(),
-        drop_pending_updates=False,
-    )
-
-    webhook_info = await bot.get_webhook_info()
-    logger.info(
-        "Webhook configured: url=%s pending_updates=%s last_error_date=%s last_error_message=%s",
-        webhook_info.url,
-        webhook_info.pending_update_count,
-        webhook_info.last_error_date,
-        webhook_info.last_error_message,
-    )
-
+    app = web.Application()
     scheduler = AsyncIOScheduler(timezone=settings.timezone)
-    scheduler.add_job(
-        scheduled_job, "interval", seconds=15, args=[bot],
-        max_instances=1, coalesce=True
-    )
-    scheduler.add_job(
-        snapshot_job, "interval", hours=1, args=[bot],
-        max_instances=1, coalesce=True
-    )
-    scheduler.start()
-    logger.info("Scheduler started.")
-    return scheduler
+
+    async def health(request: web.Request) -> web.Response:
+        return web.json_response({
+            "status": "ok",
+            "webhook": settings.webhook_path,
+            "scheduler_running": scheduler.running,
+        })
+
+    async def on_startup(application: web.Application) -> None:
+        webhook_url = f"{settings.webhook_base_url}{settings.webhook_path}"
+        await bot.set_webhook(
+            url=webhook_url,
+            secret_token=settings.webhook_secret,
+            allowed_updates=dp.resolve_used_update_types(),
+            drop_pending_updates=False,
+        )
+        info = await bot.get_webhook_info()
+        logger.info(
+            "Webhook ready: url=%s pending=%s last_error=%s",
+            info.url, info.pending_update_count, info.last_error_message,
+        )
+
+        scheduler.add_job(
+            scheduled_job, "interval", seconds=15, args=[bot],
+            max_instances=1, coalesce=True,
+        )
+        scheduler.add_job(
+            snapshot_job, "interval", hours=1, args=[bot],
+            max_instances=1, coalesce=True,
+        )
+        scheduler.start()
+        logger.info("Bot startup complete.")
+
+    async def on_cleanup(application: web.Application) -> None:
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+        await db.close()
+        await bot.session.close()
+        logger.info("Bot resources closed.")
+
+    app.router.add_get("/", health)
+    SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=settings.webhook_secret,
+    ).register(app, path=settings.webhook_path)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
 
 
-settings.validate()
-if not settings.webhook_base_url or not settings.webhook_secret:
-    raise RuntimeError("WEBHOOK_BASE_URL and WEBHOOK_SECRET are required")
-
-logger.info(
-    "Configuration validated. Admin count=%s timezone=%s webhook_path=%s",
-    len(settings.admin_ids), settings.timezone, settings.webhook_path
-)
-
-loop = asyncio.new_event_loop()
-threading.Thread(target=start_loop, args=(loop,), daemon=True, name="telegram-async-loop").start()
-
-bot = Bot(settings.bot_token)
-dp = Dispatcher(storage=MemoryStorage())
-dp.include_router(router)
-configure(loop, bot, dp)
-
-try:
-    scheduler = asyncio.run_coroutine_threadsafe(startup(bot, dp), loop).result(timeout=30)
-except Exception:
-    logger.exception("Bot startup failed while configuring Telegram webhook.")
-    raise
+if __name__ == "__main__":
+    web.run_app(create_app(), host="0.0.0.0", port=settings.port)

@@ -3,7 +3,7 @@ services:
     name: telegram-admin-panel
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn -w 1 --threads 8 -b 0.0.0.0:$PORT run:app
+    startCommand: python run.py
     healthCheckPath: /
     envVars:
       - key: PYTHON_VERSION
