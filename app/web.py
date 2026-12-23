@@ -1,3 +1,5 @@
+import logging
+
 from flask import Flask, request, abort, jsonify
 from aiogram.types import Update
 from .config import settings
@@ -24,10 +26,13 @@ def telegram_webhook():
     payload = request.get_json(silent=True)
     if not payload:
         abort(400)
-    update = Update.model_validate(payload, context={"bot": _bot})
-    future = __import__("asyncio").run_coroutine_threadsafe(_dispatcher.feed_update(_bot, update), _loop)
     try:
+        update = Update.model_validate(payload, context={"bot": _bot})
+        future = __import__("asyncio").run_coroutine_threadsafe(
+            _dispatcher.feed_update(_bot, update), _loop
+        )
         future.result(timeout=20)
     except Exception:
+        app.logger.exception("TELEGRAM WEBHOOK ERROR")
         abort(500)
     return "", 200
