@@ -2,6 +2,48 @@ from datetime import datetime, timezone
 from .db import db
 from .keyboards import url_keyboard
 
+
+def extract_message(message):
+    """Convert an incoming Telegram message into the database post format."""
+    text = message.text or message.caption or ""
+
+    if message.text is not None:
+        return {
+            "content_type": "text",
+            "text_content": message.text,
+            "file_id": None,
+            "buttons": [],
+        }
+
+    if message.photo:
+        file_id = message.photo[-1].file_id
+        content_type = "photo"
+    elif message.video:
+        file_id = message.video.file_id
+        content_type = "video"
+    elif message.audio:
+        file_id = message.audio.file_id
+        content_type = "audio"
+    elif message.document:
+        file_id = message.document.file_id
+        content_type = "document"
+    elif message.animation:
+        file_id = message.animation.file_id
+        content_type = "animation"
+    elif message.voice:
+        file_id = message.voice.file_id
+        content_type = "voice"
+    else:
+        return None
+
+    return {
+        "content_type": content_type,
+        "text_content": text,
+        "file_id": file_id,
+        "buttons": [],
+    }
+
+
 async def publish_message(bot, post, channels, post_id):
     markup = url_keyboard(post.get("buttons") or [])
     delivered = 0
