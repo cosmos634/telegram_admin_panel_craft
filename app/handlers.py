@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from aiogram import Router, F, Bot
 from aiogram.filters import Command, CommandStart
@@ -9,6 +10,7 @@ from .keyboards import main_menu, url_keyboard
 from .publisher import extract_message, publish_message
 from .states import PostFlow, EditFlow
 
+logger = logging.getLogger("cosmos.handlers")
 router = Router()
 
 def is_admin(user_id: int) -> bool:
@@ -16,11 +18,15 @@ def is_admin(user_id: int) -> bool:
 
 @router.message(~F.from_user.id.in_(settings.admin_ids))
 async def reject_non_admin(message: Message):
+    logger.info("Non-admin filter matched; attempting rejection response.")
     await message.answer("⛔ Ruxsat yo‘q.")
+    logger.info("Non-admin rejection response sent.")
 
 @router.message(CommandStart())
 async def start(message: Message):
+    logger.info("START handler entered.")
     await message.answer("COSMOS • Channel Control\nBoshqaruv paneli tayyor.", reply_markup=main_menu())
+    logger.info("START handler response sent.")
 
 @router.message(Command("addchannel"))
 async def add_channel(message: Message, bot: Bot):
@@ -35,6 +41,7 @@ async def add_channel(message: Message, bot: Bot):
         await db.add_channel(chat.id, chat.title or str(chat.id), chat.username)
         await message.answer(f"✅ Kanal qo‘shildi: {chat.title}")
     except Exception:
+        logger.exception("Channel registration failed.")
         await message.answer("Kanalni tekshirib bo‘lmadi. Bot admin ekanini va username to‘g‘riligini tekshiring.")
 
 @router.message(Command("editpost"))
@@ -71,6 +78,7 @@ async def edit_post_content(message: Message, state: FSMContext, bot: Bot):
                                                message_id=int(item["telegram_message_id"]), reply_markup=markup)
             changed += 1
         except Exception:
+            logger.exception("Post edit failed for one delivery.")
             continue
     await db.update_post(post_id, {"text_content": message.text})
     await state.clear()
@@ -97,6 +105,7 @@ async def statistics(message: Message, bot: Bot):
             growth = f" | 30 kunlik: {count - baseline:+,}" if baseline is not None else " | 30 kunlik: yig‘ilmoqda"
             lines.append(f"• {channel['title']}: <b>{count:,}</b>{growth}")
         except Exception:
+            logger.exception("Subscriber stats failed for a channel.")
             lines.append(f"• {channel['title']}: ma’lumot olinmadi")
     await message.answer("📊 <b>Obunachilar</b>\n" + "\n".join(lines), parse_mode="HTML")
 
@@ -168,6 +177,7 @@ async def finish_post(message: Message, state: FSMContext, bot: Bot):
         count = await publish_message(bot, post, selected, int(post["id"]))
         await message.answer(f"✅ Post {count} ta kanalga yuborildi.")
     except Exception:
+        logger.exception("Immediate post publishing failed.")
         await db.update_post(int(post["id"]), {"status": "failed"})
         await message.answer("Post yuborishda xatolik. Kanal huquqlari va media faylni tekshiring.")
 
@@ -179,7 +189,7 @@ async def scheduled_job(bot: Bot):
             channels = [c for c in await db.list_channels() if int(c["id"]) in targets]
             await publish_message(bot, post, channels, int(post["id"]))
         except Exception:
-            await db.update_post(int(post["id"]), {"status": "failed"})
+            logger.exception("Scheduled post failed.")
 
 async def snapshot_job(bot: Bot):
     for channel in await db.list_channels():
@@ -187,4 +197,5 @@ async def snapshot_job(bot: Bot):
             count = await bot.get_chat_member_count(int(channel["chat_id"]))
             await db.save_snapshot(int(channel["id"]), count)
         except Exception:
+            logger.exception("Subscriber snapshot failed.")
             continue
