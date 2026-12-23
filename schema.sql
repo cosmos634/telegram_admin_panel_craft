@@ -13,6 +13,7 @@ create table if not exists public.posts (
   text_content text,
   file_id text,
   buttons jsonb not null default '[]'::jsonb,
+  target_channel_ids jsonb not null default '[]'::jsonb,
   status text not null default 'draft' check (status in ('draft','scheduled','sending','sent','failed')),
   scheduled_at timestamptz,
   created_by bigint not null,
@@ -41,10 +42,8 @@ create table if not exists public.subscriber_snapshots (
 create index if not exists idx_posts_schedule on public.posts(status, scheduled_at);
 create index if not exists idx_snapshots_channel_time on public.subscriber_snapshots(channel_id, captured_at desc);
 create index if not exists idx_deliveries_post on public.post_deliveries(post_id);
-
 alter table public.channels enable row level security;
 alter table public.posts enable row level security;
 alter table public.post_deliveries enable row level security;
 alter table public.subscriber_snapshots enable row level security;
-
--- Server uses the Supabase service-role key. Never expose it to clients.
+-- Use the service-role key only on the server. Never expose it to clients.
