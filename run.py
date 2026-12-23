@@ -4,8 +4,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from app.config import settings
-from app.db import db
-from app.handlers import router, scheduled_job
+from app.handlers import router, scheduled_job, snapshot_job
 from app.web import app, configure
 
 def start_loop(loop):
@@ -21,6 +20,7 @@ async def startup(bot, dp):
     )
     scheduler = AsyncIOScheduler(timezone=settings.timezone)
     scheduler.add_job(scheduled_job, "interval", seconds=15, args=[bot], max_instances=1, coalesce=True)
+    scheduler.add_job(snapshot_job, "interval", hours=1, args=[bot], max_instances=1, coalesce=True)
     scheduler.start()
     return scheduler
 
